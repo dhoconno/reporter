@@ -1,5 +1,5 @@
 requests
-plotly
+plotly==6.0.1
 numpy
 kaleido==0.2.1
 bs4
