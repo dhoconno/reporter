@@ -1,8 +1,5 @@
 name: Update NIH Reporter Data
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/update-nih-data.yml']
   schedule:
     - cron: '0 12 * * *' # Run at noon every day
   workflow_dispatch:    # Allow manual triggers
@@ -60,7 +57,7 @@ jobs:
           exit_code=$?
 
           # If force_update is true, override the check results
-          if [[ "${{ inputs.force_update }}" == "true" || "${{ github.event_name }}" == "push" ]]; then
+          if [[ "${{ inputs.force_update }}" == "true" ]]; then
             echo "Force update requested - will process all sources"
             echo "has_updates=true" >> $GITHUB_OUTPUT
             echo "update_reporter=true" >> $GITHUB_OUTPUT
