@@ -5,3 +5,4 @@
 error_records
 debug
 cache
+__pycache__/
