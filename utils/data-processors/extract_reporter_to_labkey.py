@@ -3,10 +3,19 @@
 Uniqueness is determined by appl_id alone: any record whose appl_id
 already exists in LabKey will be skipped.
 
+RePORTER usually publishes an award two to eight weeks after its
+award_notice_date, so the routine sync selects records by the date
+RePORTER added them, not by notice date.
+
 Run the sync::
 
-       python extract_reporter_to_labkey.py         # last 14 days
-       python extract_reporter_to_labkey.py --force # back-fill 10 years
+       python extract_reporter_to_labkey.py                    # awards added in the last 45 days
+       python extract_reporter_to_labkey.py --lookback-days 90 # longer catch-up window
+       python extract_reporter_to_labkey.py --start 2025-03-01 # back-fill by award_notice_date
+       python extract_reporter_to_labkey.py --force            # back-fill 10 years
+
+The script exits non-zero when any record is rejected by LabKey or is
+still missing after the sync, so a failed import fails the workflow.
 """
 
 from __future__ import annotations
@@ -17,10 +26,11 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import traceback
 from datetime import date, datetime, timedelta
-from typing import Dict, List, Set, Tuple, Any
+from typing import Dict, Iterator, List, Set, Tuple, Any
 
 import requests
 from labkey.api_wrapper import APIWrapper
@@ -60,23 +70,64 @@ log = logging.getLogger("ihireporter_sync")
 
 # ------------------------ NIH RePORTER API ------------------------- #
 
-def fetch_batch(from_date: str, to_date: str, offset: int) -> Tuple[List[dict], int]:
+REPORTER_MAX_OFFSET = 14999    # RePORTER rejects offsets beyond this
+DEFAULT_LOOKBACK_DAYS = 45     # survives several missed weekly runs
+
+
+def fetch_batch(field: str, from_date: str, to_date: str, offset: int) -> Tuple[List[dict], int]:
+    """Fetch one page of RePORTER projects whose `field` falls in [from_date, to_date]."""
     payload = {
-        "criteria": {"award_notice_date": {"from_date": from_date, "to_date": to_date}},
+        "criteria": {field: {"from_date": from_date, "to_date": to_date}},
         "limit": BATCH_SIZE,
         "offset": offset,
     }
-    try:
-        r = requests.post(API_URL, json=payload, timeout=30)
-        r.raise_for_status()
-        js = r.json()
-        return js.get("results", []), js.get("meta", {}).get("total", 0)
-    except requests.RequestException as e:
-        log.error(f"RePORTER API error: {e}")
-        if hasattr(e, 'response') and e.response:
-            log.error(f"Response status: {e.response.status_code}")
-            log.error(f"Response content: {e.response.text[:500]}")
-        raise
+    for attempt in range(3):
+        try:
+            r = requests.post(API_URL, json=payload, timeout=120)
+            r.raise_for_status()
+            js = r.json()
+            return js.get("results", []), js.get("meta", {}).get("total", 0)
+        except requests.RequestException as e:
+            log.error(f"RePORTER API error (attempt {attempt + 1}/3): {e}")
+            if getattr(e, "response", None) is not None:
+                log.error(f"Response status: {e.response.status_code}")
+                log.error(f"Response content: {e.response.text[:500]}")
+            if attempt == 2:
+                raise
+            time.sleep(5 * (attempt + 1))
+
+
+def iter_reporter_awards(field: str, start: date, end: date) -> Iterator[dict]:
+    """
+    Yield every RePORTER award whose `field` falls in [start, end].
+
+    The range is walked in 7-day chunks (1-day chunks if a week is too
+    large for RePORTER's offset limit). Records without an
+    award_notice_date are not awards and are skipped.
+    """
+    chunk_start = start
+    while chunk_start <= end:
+        chunk_end = min(chunk_start + timedelta(days=6), end)
+        _, total = fetch_batch(field, str(chunk_start), str(chunk_end), 0)
+        if total > REPORTER_MAX_OFFSET and chunk_end > chunk_start:
+            days = [chunk_start + timedelta(days=i) for i in range((chunk_end - chunk_start).days + 1)]
+        else:
+            days = [None]
+        for day in days:
+            a, b = (day, day) if day else (chunk_start, chunk_end)
+            offset = 0
+            while True:
+                batch, total = fetch_batch(field, str(a), str(b), offset)
+                if total > REPORTER_MAX_OFFSET:
+                    raise RuntimeError(f"{total} records for {field} {a}..{b} exceed RePORTER's offset limit")
+                for rec in batch:
+                    if rec.get("award_notice_date") and rec.get("appl_id"):
+                        yield rec
+                offset += len(batch)
+                if not batch or offset >= total:
+                    break
+                time.sleep(0.4)
+        chunk_start = chunk_end + timedelta(days=1)
 
 
 def compress(seq: List[str] | None) -> str | None:
@@ -152,60 +203,22 @@ def map_record(rec: dict) -> Dict[str, object]:
 
 # -------------------- LabKey APIWrapper Helpers -------------------- #
 
-def fetch_existing_appl_ids(api: APIWrapper, start_date: str, end_date: str) -> Set[int]:
-    """
-    Page through the LabKey list, grabbing appl_id from every row
-    within the given date range.
-    """
+def fetch_existing_appl_ids(api: APIWrapper, appl_ids: Set[int]) -> Set[int]:
+    """Return the subset of appl_ids that already exist in the LabKey list."""
     existing: Set[int] = set()
-    offset = 0
-    page_size = 1000
-
-    while True:
-        # build two QueryFilter objects (these are AND'ed together)
-        filters = [
-            QueryFilter(
-                "award_notice_date",
-                start_date,
-                QueryFilter.Types.DATE_GREATER_THAN_OR_EQUAL,
-            ),
-            QueryFilter(
-                "award_notice_date",
-                end_date,
-                QueryFilter.Types.DATE_LESS_THAN_OR_EQUAL,
-            ),
-        ]
-
-        try:
-            resp = api.query.select_rows(
-                LABKEY_SCHEMA,
-                LABKEY_LIST,
-                columns=["appl_id"],
-                filter_array=filters,      # <-- use filter_array here
-                offset=offset,
-                max_rows=page_size,
-            )
-
-            rows = resp.get("rows", [])
-            if not rows:
-                break
-
-            for r in rows:
-                existing.add(int(r["appl_id"]))
-            offset += len(rows)
-            
-        except Exception as e:
-            log.error(f"Error fetching existing appl_ids: {e}")
-            log.error(traceback.format_exc())
-            raise
-
-    log.info(
-        "Loaded %d existing appl_id values from date range %s to %s",
-        len(existing),
-        start_date,
-        end_date,
-    )
+    ids = sorted(appl_ids)
+    for i in range(0, len(ids), 200):
+        chunk = ids[i:i + 200]
+        resp = api.query.select_rows(
+            LABKEY_SCHEMA,
+            LABKEY_LIST,
+            columns=["appl_id"],
+            filter_array=[QueryFilter("appl_id", ";".join(map(str, chunk)), QueryFilter.Types.IN)],
+            max_rows=-1,
+        )
+        existing.update(int(r["appl_id"]) for r in resp.get("rows", []))
     return existing
+
 
 def insert_new_rows(api: APIWrapper, rows: List[Dict[str, object]]) -> Tuple[int, List[Dict[str, object]]]:
     """
@@ -284,13 +297,62 @@ def write_failed_records_to_csv(records: List[Dict[str, Any]], date_range: str) 
 
 # ------------------------------ Sync Loop ------------------------------ #
 
-def run_sync(force: bool, dry_run: bool = False) -> None:
-    # 1) get API key & init client
+def sync_window(api: APIWrapper, field: str, start: date, end: date, dry_run: bool) -> Tuple[int, int, int, List[Dict[str, Any]], Set[int]]:
+    """
+    Insert every RePORTER award in the window that LabKey lacks.
+
+    Returns (awards found, already present, inserted, rejected rows, still missing appl_ids).
+    """
+    log.info(f"Syncing awards by {field} from {start} to {end}{' [DRY RUN]' if dry_run else ''}")
+    found: Set[int] = set()
+    already = inserted = 0
+    failed: List[Dict[str, Any]] = []
+    pending: Dict[int, dict] = {}
+
+    def flush() -> None:
+        nonlocal already, inserted
+        if not pending:
+            return
+        existing = fetch_existing_appl_ids(api, set(pending))
+        already += len(existing)
+        rows = [map_record(rec) for appl, rec in pending.items() if appl not in existing]
+        pending.clear()
+        if not rows:
+            return
+        if dry_run:
+            log.info(f"  Would insert {len(rows)} rows [DRY RUN]")
+            inserted += len(rows)
+            return
+        n, bad = insert_new_rows(api, rows)
+        inserted += n
+        failed.extend(bad)
+        log.info(f"  +{n} rows inserted (running total: {inserted})" + (f", {len(bad)} rejected" if bad else ""))
+
+    for rec in iter_reporter_awards(field, start, end):
+        appl = int(rec["appl_id"])
+        if appl in found:
+            continue
+        found.add(appl)
+        pending[appl] = rec
+        if len(pending) >= BATCH_SIZE:
+            flush()
+    flush()
+
+    missing = set() if dry_run else found - fetch_existing_appl_ids(api, found)
+    log.info(f"RePORTER awards found: {len(found)}; already in LabKey: {already}; "
+             f"inserted: {inserted}; rejected: {len(failed)}; still missing: {len(missing)}")
+    if failed:
+        log.error(f"First rejected appl_ids: {[r['appl_id'] for r in failed[:10]]}")
+    if missing:
+        log.error(f"First missing appl_ids: {sorted(missing)[:10]}")
+    return len(found), already, inserted, failed, missing
+
+
+def run_sync(field: str, start: date, end: date, dry_run: bool = False) -> int:
     api_key = os.environ.get("LABKEY_API_KEY")
     if not api_key:
         raise RuntimeError("LABKEY_API_KEY environment variable not set")
 
-    # Create API client with proper API key authentication
     api = APIWrapper(
         domain=LABKEY_DOMAIN,
         container_path=LABKEY_PROJECT,
@@ -298,229 +360,18 @@ def run_sync(force: bool, dry_run: bool = False) -> None:
         use_ssl=True,
         api_key=api_key,
     )
-    
-    log.info(f"Connecting to {LABKEY_DOMAIN}/{LABKEY_PROJECT} with API key authentication {'(DRY RUN)' if dry_run else ''}")
-    try:
-        # Simple test query to verify connection
-        test = api.query.select_rows("core", "containers", max_rows=1)
-        log.info("Connection successful")
-    except Exception as e:
-        log.error(f"Connection test failed: {e}")
-        log.error(traceback.format_exc())
-        raise
+    log.info(f"Connecting to {LABKEY_DOMAIN}/{LABKEY_PROJECT} with API key authentication")
+    api.query.select_rows("core", "containers", max_rows=1)
+    log.info("Connection successful")
 
-    # 2) determine date range
-    today = date.today()
-    
-    # New: Collect all failed records across the entire run
-    all_failed_records = []
-    
-    if not force:
-        # Normal mode: process last 14 days in one query
-        start_date = today - timedelta(days=14)
-        s_str = start_date.strftime("%Y-%m-%d")
-        e_str = today.strftime("%Y-%m-%d")
-        log.info(f"Sync window begins {s_str} (normal mode)")
-        
-        # Fetch existing records from LabKey for deduplication
-        log.info(f"Fetching existing records from LabKey for date range {s_str} to {e_str}")
-        existing_ids = fetch_existing_appl_ids(api, s_str, e_str)
-        
-        # Process the date range directly and collect failed records
-        reporter_total, inserted_total, failed_records = process_date_range(api, s_str, e_str, existing_ids, dry_run)
-        all_failed_records.extend(failed_records)
-    else:
-        # Force mode: process 10 years month by month to avoid offset limitations
-        start_date = date(today.year - 10, 1, 1)
-        log.info(f"Sync window begins {start_date.strftime('%Y-%m-%d')} (force mode - processing month by month)")
-        
-        grand_total_expected = 0
-        grand_total_inserted = 0
-        grand_total_failed = 0
-        current = start_date.replace(day=1)
-        
-        # Process each month separately
-        while current <= today:
-            y, m = current.year, current.month
-            # Calculate end of month
-            if m == 12:
-                next_month = date(y + 1, 1, 1)
-            else:
-                next_month = date(y, m + 1, 1)
-            end_date = min(next_month - timedelta(days=1), today)
-            
-            s_str = current.strftime("%Y-%m-%d")
-            e_str = end_date.strftime("%Y-%m-%d")
-            
-            log.info(f"Processing month {s_str} to {e_str}")
-            expected, inserted, failed_records = process_month(api, s_str, e_str, dry_run)
-            
-            # Add this month's failed records to the overall collection
-            all_failed_records.extend(failed_records)
-            
-            grand_total_expected += expected
-            grand_total_inserted += inserted
-            grand_total_failed += len(failed_records)
-            
-            # Advance to next month
-            current = next_month
-            
-        log.info(f"Force sync complete summary:")
-        log.info(f"- Total records expected from RePORTER: {grand_total_expected}")
-        log.info(f"- Total records inserted into LabKey: {grand_total_inserted}")
-        log.info(f"- Total records failed: {grand_total_failed}")
-            
-        # Calculate percentage
-        if grand_total_expected > 0:
-            pct = (grand_total_inserted / grand_total_expected) * 100
-            log.info(f"- Sync completion: {pct:.2f}% of expected records inserted")
-    
-    # Write all failed records to a single CSV at the end
-    if all_failed_records and not dry_run:
-        # Create a single date range string for the filename
-        if force:
-            date_range = f"10yr_{start_date.strftime('%Y%m%d')}_to_{today.strftime('%Y%m%d')}"
-        else:
-            date_range = f"14d_{start_date.strftime('%Y%m%d')}_to_{today.strftime('%Y%m%d')}"
-            
-        csv_file = write_failed_records_to_csv(all_failed_records, date_range)
-        log.info(f"All {len(all_failed_records)} failed records written to {csv_file} for manual import")
+    _, _, _, failed, missing = sync_window(api, field, start, end, dry_run)
 
-
-def process_date_range(api, start_date, end_date, existing_ids, dry_run):
-    """Process a specific date range with duplicate checking against existing_ids"""
-    total_new = 0
-    total_failed = 0
-    reporter_total = 0
-    already_exists = 0
-    offset = 0
-    all_failed_records = []
-    
-    while True:
-        try:
-            batch, total = fetch_batch(start_date, end_date, offset)
-            if offset == 0:
-                # Log the total records in RePORTER for this date range
-                reporter_total = total
-                log.info(f"Found {reporter_total} records in RePORTER for this date range")
-            
-            if not batch:
-                break
-                
-            to_insert = []
-            for rec in batch:
-                appl = int(rec.get("appl_id")) if rec.get("appl_id") else None
-                if appl and appl in existing_ids:
-                    already_exists += 1
-                    continue
-                to_insert.append(map_record(rec))
-                existing_ids.add(appl)
-                if TEST_LIMIT and total_new + len(to_insert) >= TEST_LIMIT:
-                    break
-                    
-            # Process batch statistics
-            if to_insert:
-                if dry_run:
-                    log.info(f"  Would insert {len(to_insert)} rows (running {total_new + len(to_insert)}) [DRY RUN]")
-                    inserted = len(to_insert)
-                    failed_rows = []
-                else:
-                    inserted, failed_rows = insert_new_rows(api, to_insert)
-                    if failed_rows:
-                        log.warning(f"  Failed to insert {len(failed_rows)} rows in this batch")
-                        all_failed_records.extend(failed_rows)
-                    
-                    log.info(f"  +{inserted} rows inserted (running total: {total_new + inserted})")
-                    
-                total_new += inserted
-                    
-            if len(batch) < BATCH_SIZE or (TEST_LIMIT and total_new >= TEST_LIMIT):
-                break
-                
-            offset += len(batch)
-            time.sleep(0.4)
-        
-        except Exception as e:
-            log.error(f"Error processing batch at offset {offset}: {e}")
-            log.error(traceback.format_exc())
-            # Continue with the next batch
-            offset += BATCH_SIZE
-            time.sleep(1)  # Longer pause after error
-    
-    # Final statistics
-    log.info(f"RePORTER statistics for {start_date} → {end_date}:")
-    log.info(f"  - Total records found in RePORTER: {reporter_total}")
-    log.info(f"  - Already in LabKey: {already_exists}")
-    log.info(f"  - New records added: {total_new}")
-    log.info(f"  - Failed records: {len(all_failed_records)}")
-    
-    if reporter_total > 0:
-        expected_new = reporter_total - already_exists
-        pct = (total_new / expected_new) * 100 if expected_new > 0 else 100
-        log.info(f"  - Sync completion: {pct:.2f}% of expected new records inserted")
-    
-    log.info(f"Sync complete — {total_new} new rows {'would be' if dry_run else 'were'} inserted")
-    
-    return reporter_total, total_new, all_failed_records
-
-
-def process_month(api, start_date, end_date, dry_run):
-    """Process a single month without checking for duplicates in LabKey"""
-    total_inserted = 0
-    reporter_total = 0
-    offset = 0
-    all_failed_records = []
-    
-    while True:
-        try:
-            batch, total = fetch_batch(start_date, end_date, offset)
-            if offset == 0:
-                reporter_total = total
-                log.info(f"Found {reporter_total} records in RePORTER for this month")
-            
-            if not batch:
-                break
-                
-            # Don't check for duplicates in force mode - let LabKey handle it
-            to_insert = [map_record(rec) for rec in batch]
-            
-            # Process batch
-            if to_insert:
-                if dry_run:
-                    log.info(f"  Would insert {len(to_insert)} rows (running total: {total_inserted + len(to_insert)}) [DRY RUN]")
-                    inserted = len(to_insert)
-                    failed_rows = []
-                else:
-                    inserted, failed_rows = insert_new_rows(api, to_insert)
-                    if failed_rows:
-                        log.warning(f"  Failed to insert {len(failed_rows)} rows in this batch")
-                        all_failed_records.extend(failed_rows)
-                    
-                    log.info(f"  +{inserted} rows inserted (running total: {total_inserted + inserted})")
-                
-                total_inserted += inserted
-                    
-            if len(batch) < BATCH_SIZE or offset + len(batch) >= 14999:
-                # Stop if we've reached the API limit or have all records
-                break
-                
-            offset += len(batch)
-            time.sleep(0.4)  # Be nice to the API
-        
-        except Exception as e:
-            log.error(f"Error processing batch at offset {offset}: {e}")
-            log.error(traceback.format_exc())
-            # Continue with the next batch
-            offset += BATCH_SIZE
-            time.sleep(1)  # Longer pause after error
-    
-    # Final statistics
-    log.info(f"Month completed: {reporter_total} found, {total_inserted} inserted, {len(all_failed_records)} failed")
-    if reporter_total > 0:
-        pct = (total_inserted / reporter_total) * 100
-        log.info(f"Month completion rate: {pct:.2f}%")
-    
-    return reporter_total, total_inserted, all_failed_records
+    if failed:
+        csv_file = write_failed_records_to_csv(failed, f"{field}_{start:%Y%m%d}_to_{end:%Y%m%d}")
+        log.error(f"{len(failed)} records were rejected by LabKey; see {csv_file}")
+    if failed or missing:
+        return 1
+    return 0
 
 
 # ---------------------------- Entrypoint ---------------------------- #
@@ -529,21 +380,32 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(
         description="Sync NIH RePORTER → LabKey nih_reporter list (unique by appl_id)."
     )
-    p.add_argument(
-        "--force",
-        action="store_true",
-        help="Back-fill ten years (instead of last 14 days)",
-    )
-    p.add_argument(
-        "--dry-run", "-n",
-        action="store_true",
-        help="Simulate the sync without inserting records into LabKey",
-    )
+    p.add_argument("--lookback-days", type=int, default=DEFAULT_LOOKBACK_DAYS,
+                   help=f"Sync awards RePORTER added in the last N days (default {DEFAULT_LOOKBACK_DAYS})")
+    p.add_argument("--start", type=date.fromisoformat,
+                   help="Back-fill awards with award_notice_date on or after this date (YYYY-MM-DD)")
+    p.add_argument("--end", type=date.fromisoformat, default=date.today(),
+                   help="End of the back-fill window (default today)")
+    p.add_argument("--force", action="store_true",
+                   help="Back-fill ten years by award_notice_date")
+    p.add_argument("--dry-run", "-n", action="store_true",
+                   help="Simulate the sync without inserting records into LabKey")
     args = p.parse_args()
+
+    if args.force:
+        args.start = date(date.today().year - 10, 1, 1)
+    if args.start:
+        field, start, end = "award_notice_date", args.start, args.end
+    else:
+        field, end = "date_added", date.today()
+        start = end - timedelta(days=args.lookback_days)
+
     try:
-        run_sync(force=args.force, dry_run=args.dry_run)
+        sys.exit(run_sync(field, start, end, dry_run=args.dry_run))
     except KeyboardInterrupt:
         log.warning("Interrupted by user; partial progress kept.")
+        sys.exit(130)
     except Exception as e:
         log.error(f"Unhandled exception: {e}")
         log.error(traceback.format_exc())
+        sys.exit(1)

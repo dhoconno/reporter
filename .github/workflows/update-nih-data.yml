@@ -116,8 +116,12 @@ jobs:
           echo "=== Initial Disk Space ==="
           df -h
 
+      # Check out the current main, not the triggering commit: a re-run of an
+      # older run would otherwise regenerate files that main already tracks
+      # and abort the later `git pull --rebase`.
       - uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
           persist-credentials: true
 
@@ -324,8 +328,9 @@ jobs:
         with:
           path: 'pages'
 
+      # Runs even if plotting failed: the LabKey sync reads RePORTER directly.
       - name: Upload NIH Reporter data to LabKey
-        if: needs.check-for-updates.outputs.update_reporter == 'true'
+        if: ${{ !cancelled() && needs.check-for-updates.outputs.update_reporter == 'true' }}
         run: python utils/data-processors/extract_reporter_to_labkey.py
         env:
           LABKEY_API_KEY: ${{ secrets.LABKEY_API_KEY }}

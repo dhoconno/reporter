@@ -1,0 +1,46 @@
+name: Backfill NIH RePORTER into LabKey
+
+# Inserts any RePORTER award missing from the LabKey nih_reporter list,
+# selected by award_notice_date. Existing rows are never changed.
+on:
+  workflow_dispatch:
+    inputs:
+      start:
+        description: 'First award_notice_date to back-fill (YYYY-MM-DD)'
+        required: true
+      end:
+        description: 'Last award_notice_date (YYYY-MM-DD, default today)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: labkey-sync
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install labkey==3.4.0 requests
+      - name: Back-fill and verify
+        env:
+          LABKEY_API_KEY: ${{ secrets.LABKEY_API_KEY }}
+          START: ${{ inputs.start }}
+          END: ${{ inputs.end }}
+        run: |
+          python utils/data-processors/extract_reporter_to_labkey.py --start "$START" ${END:+--end "$END"}
+      - name: Keep rejected records
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: labkey-rejected-records
+          path: error_records/
+          if-no-files-found: ignore
