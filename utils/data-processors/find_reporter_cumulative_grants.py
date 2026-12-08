@@ -36,6 +36,9 @@ print("Local cache directory created:", cache_base_dir)
 
 API_URL = "https://api.reporter.nih.gov/v2/projects/search"
 
+# Bump when the fetch logic changes so stale cached months are re-fetched.
+CACHE_VERSION = 2
+
 
 class NIHReporterCache:
     def __init__(self, cache_dir=cache_base_dir):
@@ -73,6 +76,8 @@ class NIHReporterCache:
             
             if not all(key in data for key in ["fetch_date", "grants"]):
                 return None
+            if data.get("version") != CACHE_VERSION:
+                return None
             fetch_date = datetime.datetime.strptime(data["fetch_date"], "%Y-%m-%d").date()
             if (today - fetch_date).days > 7:
                 return None
@@ -85,6 +90,7 @@ class NIHReporterCache:
         """Save grant data to cache with compression along with the current fetch date."""
         cache_path = self.get_cache_path(year, month)
         data = {
+            "version": CACHE_VERSION,
             "fetch_date": datetime.date.today().strftime("%Y-%m-%d"),
             "grants": grants,
         }
@@ -192,79 +198,78 @@ def get_pastel_color(i, total):
     return f"#{int(r*255):02X}{int(g*255):02X}{int(b*255):02X}"
 
 
+REPORTER_MAX_OFFSET = 15000
+
+
 def fetch_grants_by_award_date(start_date):
     """
-    Query the NIH RePORTER API for projects with award_notice_date between start_date and the first day
-    of the next month.
+    Query the NIH RePORTER API for every project with an award_notice_date in
+    start_date's calendar month.
+
+    The month is fetched in 7-day windows so no query reaches RePORTER's
+    15,000-offset limit. Results are not sorted: paging with offset over a
+    sort key shared by thousands of rows (award_notice_date) makes pages
+    overlap, which duplicated some awards and dropped others. Records are
+    de-duplicated by appl_id.
     """
     if start_date.month == 12:
         next_month = start_date.replace(year=start_date.year + 1, month=1, day=1)
     else:
         next_month = start_date.replace(month=start_date.month + 1, day=1)
+    month_end = next_month - datetime.timedelta(days=1)
 
-    results = []
-    offset = 0
-    limit = 500
+    by_appl_id = {}
+    window_start = start_date
+    while window_start <= month_end:
+        window_end = min(window_start + datetime.timedelta(days=6), month_end)
+        offset = 0
+        limit = 500
+        while True:
+            query = {
+                "criteria": {
+                    "award_notice_date": {
+                        "from_date": window_start.strftime("%Y-%m-%d"),
+                        # RePORTER treats to_date as midnight, so awards
+                        # stamped later on window_end need the next day.
+                        "to_date": (window_end + datetime.timedelta(days=1)).strftime("%Y-%m-%d"),
+                    }
+                },
+                "offset": offset,
+                "limit": limit,
+            }
+            data = post_reporter_query(query)
+            batch = data.get("results", [])
+            total = data.get("meta", {}).get("total", 0)
+            if total > REPORTER_MAX_OFFSET:
+                raise RuntimeError(
+                    f"{total} awards between {window_start} and {window_end} exceed the RePORTER offset limit"
+                )
+            for grant in batch:
+                day = (grant.get("award_notice_date") or "")[:10]
+                if window_start.isoformat() <= day <= window_end.isoformat():
+                    by_appl_id[grant.get("appl_id")] = grant
+            offset += len(batch)
+            if not batch or offset >= total:
+                break
+            time.sleep(0.1)
+        window_start = window_end + datetime.timedelta(days=1)
 
-    while True:
-        query = {
-            "criteria": {
-                "award_notice_date": {
-                    "from_date": start_date.strftime("%Y-%m-%d"),
-                    "to_date": next_month.strftime("%Y-%m-%d"),
-                }
-            },
-            "offset": offset,
-            "limit": limit,
-            "sort_field": "award_notice_date",  # Explicitly sort by date
-            "sort_order": "desc",  # Get newest first
-            "fields": [
-                "award_notice_date",
-                "award_amount",
-                "agency_ic_admin",
-                "fiscal_year",
-                "project_num",
-                "contact_pi_name",
-                "project_title",
-                "organization_name",
-            ],
-        }
-        print(f"Query payload (award date): {query}")
+    print(f"Fetched {len(by_appl_id)} distinct awards for {start_date:%Y-%m}")
+    return list(by_appl_id.values())
+
+
+def post_reporter_query(query, attempts=3):
+    """POST a RePORTER search, retrying transient failures; raise if it never succeeds."""
+    for attempt in range(1, attempts + 1):
         try:
-            response = requests.post(API_URL, json=query)
-            print(f"Response status: {response.status_code}")
+            response = requests.post(API_URL, json=query, timeout=120)
             response.raise_for_status()
+            return response.json()
         except Exception as e:
-            print(f"Error fetching data for {start_date} to {next_month}: {e}")
-            break
-
-        data = response.json()
-        batch = data.get("results", [])
-        total = data.get("meta", {}).get("total", 0)
-
-        # Debug logging to show date ranges
-        if batch:
-            try:
-                first_dt = parse_award_date(batch[0].get("award_notice_date", ""))
-                last_dt = parse_award_date(batch[-1].get("award_notice_date", ""))
-                if first_dt and last_dt:
-                    first_date = first_dt.date()
-                    last_date = last_dt.date()
-                    print(f"Batch grants sorted newest to oldest: {first_date} to {last_date}")
-            except Exception:
-                pass
-
-        # Warn if the total exceeds the API offset limit.
-        if offset == 0 and total >= 15000:
-            print(
-                f"WARNING: Query for {start_date} returned {total} awards. This may exceed the API limit (15,000)."
-            )
-        results.extend(batch)
-        offset += limit
-        if offset >= min(total, 15000):
-            break
-        time.sleep(0.1)
-    return results
+            print(f"RePORTER request failed (attempt {attempt}/{attempts}): {e}")
+            if attempt == attempts:
+                raise
+            time.sleep(5 * attempt)
 
 
 def fetch_grants_with_cache(start_date, cache, force_refresh=False):
@@ -310,7 +315,7 @@ def fetch_all_grants_by_month(start_year, current_year, cutoff_date, force_refre
 
     month_limit = cutoff_date.month
     
-    # Use a dictionary to track grants by project_num to avoid duplicates
+    # Track grants by appl_id so no award is counted twice
     seen_grants = {}
     
     # Process each month
@@ -327,7 +332,13 @@ def fetch_all_grants_by_month(start_year, current_year, cutoff_date, force_refre
             grants, cache_status = fetch_grants_with_cache(start_date, cache, should_force_refresh)
             print(f"Fetched {len(grants)} grants ({cache_status})")
             
-            valid_grants = [g for g in grants if g.get("award_notice_date")]
+            valid_grants = []
+            for g in grants:
+                appl_id = g.get("appl_id")
+                if not g.get("award_notice_date") or appl_id in seen_grants:
+                    continue
+                seen_grants[appl_id] = True
+                valid_grants.append(g)
             valid_grants.sort(key=lambda g: parse_award_date(g["award_notice_date"]))
 
             for grant in valid_grants:

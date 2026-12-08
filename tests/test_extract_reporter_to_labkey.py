@@ -1,5 +1,5 @@
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utils" / "data-processors"))
@@ -8,7 +8,7 @@ import extract_reporter_to_labkey as sync  # noqa: E402
 
 
 def award(appl_id, cfda="93.866", notice="2026-11-01T00:00:00"):
-    return {"appl_id": appl_id, "award_notice_date": notice, "cfda_code": cfda}
+    return {"appl_id": appl_id, "award_notice_date": notice, "date_added": notice, "cfda_code": cfda}
 
 
 class RejectedResponse:
@@ -45,21 +45,33 @@ def test_iter_skips_non_awards_and_walks_weekly_chunks(monkeypatch):
 
     def fake_fetch(field, a, b, offset):
         calls.append((a, b, offset))
-        recs = [award(int(a.replace("-", ""))), {"appl_id": 1, "award_notice_date": None}]
+        recs = [award(int(a.replace("-", "")), notice=f"{a}T00:00:00"),
+                {"appl_id": 1, "award_notice_date": None, "date_added": f"{a}T00:00:00"}]
         return recs[offset:offset + 500], len(recs)
 
     monkeypatch.setattr(sync, "fetch_batch", fake_fetch)
     monkeypatch.setattr(sync.time, "sleep", lambda s: None)
     recs = list(sync.iter_reporter_awards("date_added", date(2026, 11, 1), date(2026, 11, 10)))
     assert [r["appl_id"] for r in recs] == [20261101, 20261108]
-    assert {(a, b) for a, b, _ in calls} == {("2026-11-01", "2026-11-07"), ("2026-11-08", "2026-11-10")}
+    # Each query runs one day past its chunk because RePORTER's to_date is midnight.
+    assert {(a, b) for a, b, _ in calls} == {("2026-11-01", "2026-11-08"), ("2026-11-08", "2026-11-11")}
+
+
+def test_iter_keeps_timestamped_last_day_and_drops_next_day(monkeypatch):
+    def fake_fetch(field, a, b, offset):
+        recs = [award(1, notice="2026-09-28T15:31:58"), award(2, notice="2026-09-29T00:00:00")]
+        return recs, len(recs)
+
+    monkeypatch.setattr(sync, "fetch_batch", fake_fetch)
+    recs = list(sync.iter_reporter_awards("award_notice_date", date(2026, 9, 22), date(2026, 9, 28)))
+    assert [r["appl_id"] for r in recs] == [1]
 
 
 def test_iter_splits_week_that_exceeds_offset_limit(monkeypatch):
     def fake_fetch(field, a, b, offset):
-        if a != b:
+        if a != str(date.fromisoformat(b) - timedelta(days=1)):
             return [], sync.REPORTER_MAX_OFFSET + 1
-        return [award(int(a.replace("-", "")))], 1
+        return [award(int(a.replace("-", "")), notice=f"{a}T00:00:00")], 1
 
     monkeypatch.setattr(sync, "fetch_batch", fake_fetch)
     recs = list(sync.iter_reporter_awards("award_notice_date", date(2026, 8, 1), date(2026, 8, 3)))

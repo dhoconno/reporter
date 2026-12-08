@@ -102,13 +102,15 @@ def iter_reporter_awards(field: str, start: date, end: date) -> Iterator[dict]:
     Yield every RePORTER award whose `field` falls in [start, end].
 
     The range is walked in 7-day chunks (1-day chunks if a week is too
-    large for RePORTER's offset limit). Records without an
+    large for RePORTER's offset limit). RePORTER treats to_date as
+    midnight, so each query runs one day past its chunk and records are
+    kept only if `field` falls inside the chunk. Records without an
     award_notice_date are not awards and are skipped.
     """
     chunk_start = start
     while chunk_start <= end:
         chunk_end = min(chunk_start + timedelta(days=6), end)
-        _, total = fetch_batch(field, str(chunk_start), str(chunk_end), 0)
+        _, total = fetch_batch(field, str(chunk_start), str(chunk_end + timedelta(days=1)), 0)
         if total > REPORTER_MAX_OFFSET and chunk_end > chunk_start:
             days = [chunk_start + timedelta(days=i) for i in range((chunk_end - chunk_start).days + 1)]
         else:
@@ -117,11 +119,12 @@ def iter_reporter_awards(field: str, start: date, end: date) -> Iterator[dict]:
             a, b = (day, day) if day else (chunk_start, chunk_end)
             offset = 0
             while True:
-                batch, total = fetch_batch(field, str(a), str(b), offset)
+                batch, total = fetch_batch(field, str(a), str(b + timedelta(days=1)), offset)
                 if total > REPORTER_MAX_OFFSET:
                     raise RuntimeError(f"{total} records for {field} {a}..{b} exceed RePORTER's offset limit")
                 for rec in batch:
-                    if rec.get("award_notice_date") and rec.get("appl_id"):
+                    day = (rec.get(field) or "")[:10]
+                    if rec.get("award_notice_date") and rec.get("appl_id") and str(a) <= day <= str(b):
                         yield rec
                 offset += len(batch)
                 if not batch or offset >= total:
