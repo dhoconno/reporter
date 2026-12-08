@@ -88,6 +88,10 @@ jobs:
     needs: check-for-updates
     if: needs.check-for-updates.outputs.has_updates == 'true'
     runs-on: ubuntu-latest
+    # Wait for any LabKey back-fill so two syncs never insert the same award.
+    concurrency:
+      group: labkey-sync
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
